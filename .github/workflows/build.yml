@@ -1,0 +1,407 @@
+# LibWrt 25.12-nss 云编译 — CMIOT AX18 (cmiot_ax18, qualcommax/ipq60xx)
+#
+# 写法依据（2027-01-01 实查上游原文）:
+#   laipeng668/openwrt-ci-roc  .github/workflows/Build-OpenWrt.yml + IPQ60XX-LibWrt.yml
+#     ubuntu-24.04 / /mnt/openwrt / ccache 与 staging 分离缓存 / make -j$(nproc) || make -j1 V=s
+#     / upload-artifact@v4 / 独立 Release job (ncipollo) / 旧缓存清理 job
+#   VIKINGYFY/OpenWRT-CI       .github/workflows/WRT-CORE.yml (workflow_call 公用核心)
+#     ubuntu-latest / /mnt/build_wrt 软链 / cache/restore+save 分离 / .ccache+staging_dir/host*+tool*
+#     / 恢复后 touch stamp + tmp/.build / 剔除大陆镜像源 / gh api 发 Release 并校验 sha256
+#   LiBwrt/LibWrt README (25.12-nss): 依赖清单、git clone -b 25.12-nss --depth 1、feeds update/install
+# 本文件取两者交集并收敛为单设备单文件: 不做多机型矩阵、不做 workflow_call 分层。
+#
+# 仓库布局约定（与其它单元对接，全部可选、缺了也能跑）:
+#   config/ax18.config   种子/完整 .config（workflow_dispatch 可改路径；缺失则自动生成最小种子）
+#   files/               rootfs overlay，存在则整目录拷入源码 files/
+#   scripts/diy-part1.sh feeds 更新前执行（改 feeds.conf.default 等），cwd=源码根
+#   scripts/diy-part2.sh feeds 安装后、defconfig 前执行（改默认 IP/主题/加包），cwd=源码根
+#   scripts/diy.sh       同 diy-part2.sh（二选一即可，两个都在则都跑，diy.sh 在后）
+#
+# 安全: 推荐 public 仓库（4 vCPU/16GB、分钟免费；private 只有 2 vCPU/8GB 且计分钟）。
+#       public 意味着 config/ 与 files/ 全公开 —— 订阅链接、节点、密码绝不能写进去，
+#       刷机后在路由器上再导入。Release 同理公开。
+
+name: Build LibWrt AX18
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "配置文件路径（相对仓库根）"
+        required: false
+        default: "config/ax18.config"
+        type: string
+      publish_release:
+        description: "同时发布到 GitHub Release（默认只上传 artifact）"
+        required: false
+        default: false
+        type: boolean
+      use_cache:
+        description: "使用 ccache/staging/dl 缓存（关掉=全量冷编译，排查缓存污染用）"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: [main, master]
+    paths:
+      - "config/**"
+      - "files/**"
+      - "scripts/**"
+      - ".github/workflows/build.yml"
+  # 需要定期跟上游时取消注释（public 仓库 60 天无活动 schedule 会被自动禁用）:
+  # schedule:
+  #   - cron: "0 18 * * 0"   # UTC 周日 18:00 = 北京时间周一 02:00
+
+# 默认只读；Release 需要 contents: write。用自动注入的 GITHUB_TOKEN，不需要任何 PAT/secret。
+permissions:
+  contents: write
+
+concurrency:
+  group: libwrt-ax18-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REPO_URL: https://github.com/LiBwrt/LibWrt.git
+  REPO_BRANCH: 25.12-nss
+  DEVICE: cmiot_ax18
+  TARGET: qualcommax
+  SUBTARGET: ipq60xx
+  OPENWRT_PATH: /mnt/openwrt
+  # rootfs 分区 96.5 MiB = 101187584 B。sysupgrade/factory 镜像任一 >= 此值即判失败。
+  MAX_IMAGE_BYTES: "101187584"
+  TZ: Asia/Shanghai
+  # push 触发时 inputs 为空，给默认值
+  CONFIG_FILE: ${{ inputs.config_file || 'config/ax18.config' }}
+  USE_CACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.use_cache }}
+
+jobs:
+  build:
+    name: LibWrt 25.12-nss / cmiot_ax18
+    # 钉 24.04 不用 ubuntu-latest: laipeng668 现行写法即 ubuntu-24.04；
+    # latest 漂移会让依赖包名/工具链悄悄变。LibWrt README 推荐更新的 Ubuntu，
+    # 但 24.04 是已被上游 CI 实证能编 25.12-nss 的版本。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360   # hosted runner 单 job 上限 6h，写满
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout（检出本仓库 config/files/scripts）
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Runner 信息
+        run: |
+          echo "CPU: $(nproc) 核 / $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
+          free -h
+          df -hT / /mnt "$GITHUB_WORKSPACE"
+
+      # hosted runner 标称 14GB SSD 且预装一堆用不上的 SDK；OpenWrt 全量构建
+      # 需要 25GB+（LibWrt README 下限），不清磁盘必爆。/mnt 是另一块临时盘，
+      # 源码放 /mnt/openwrt（laipeng668 / VIKINGYFY 都是这个套路）。
+      - name: 清理磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/share/swift /usr/local/.ghcup /opt/microsoft \
+                      /usr/lib/jvm /usr/share/miniconda || true
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo apt-get clean
+          sudo mkdir -p "$OPENWRT_PATH"
+          sudo chown -R "$(id -u):$(id -g)" "$OPENWRT_PATH" /mnt
+          df -hT / /mnt
+
+      # 依赖 = LibWrt README 清单 ∪ VIKINGYFY WRT-CORE 补充
+      # (libdw-dev / python3-pyelftools / python3-packaging / zstd / dos2unix 等)。
+      - name: 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -yqq update
+          sudo -E apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ca-certificates ccache clang cmake cpio curl \
+            device-tree-compiler dos2unix fastjar file flex gawk genisoimage \
+            gettext gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            jq libc6-dev-i386 libclang-dev libdw-dev libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool lld llvm lrzsz msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-cryptography \
+            python3-dev python3-packaging python3-pip python3-pyelftools \
+            python3-setuptools qemu-utils rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs unzip upx-ucl vim wget xmlto xxd xz-utils \
+            zlib1g-dev zstd
+          sudo apt-get clean
+          sudo timedatectl set-timezone "$TZ" || true
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 克隆 LibWrt 25.12-nss
+        id: source
+        run: |
+          for attempt in 1 2 3; do
+            if git clone --depth 1 --single-branch -b "$REPO_BRANCH" "$REPO_URL" "$OPENWRT_PATH"; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && { echo "::error::克隆失败（3 次）"; exit 1; }
+            echo "::warning::克隆失败 attempt $attempt/3，重试"
+            rm -rf "$OPENWRT_PATH"; mkdir -p "$OPENWRT_PATH"; sleep $((attempt * 5))
+          done
+          cd "$OPENWRT_PATH"
+          HASH="$(git rev-parse HEAD)"
+          echo "源码: $REPO_URL @ $REPO_BRANCH $HASH"
+          git show -s --date=short --format='作者: %an  时间: %cd  内容: %s'
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "hash7=${HASH:0:7}" >> "$GITHUB_OUTPUT"
+          # runner 在境外，剔除大陆镜像源避免 download 卡在不可达镜像（两家上游都做）
+          if [ -f scripts/projectsmirrors.json ]; then
+            jq 'with_entries(.value |= map(select(test("^https?://(mirrors\\.tencent\\.com|mirrors\\.aliyun\\.com|mirrors\\.tuna\\.tsinghua\\.edu\\.cn|mirrors\\.ustc\\.edu\\.cn|mirror\\.iscas\\.ac\\.cn|mirror\\.nju\\.edu\\.cn)(/|$)") | not)))' \
+              scripts/projectsmirrors.json > scripts/projectsmirrors.json.tmp
+            mv scripts/projectsmirrors.json.tmp scripts/projectsmirrors.json
+          fi
+          sed -i '/raw\.gitmirror\.com/d' scripts/download.pl || true
+
+      # 缓存 key 含源码 hash + config hash：上游一更新就生成新条目，
+      # restore-keys 前缀回退到上一代（ccache/staging/dl 都能增量复用）。
+      # 仓库缓存总量上限 10GB、7 天不用自动删 —— 所以 ccache 限 4G，
+      # 三份缓存加起来要留余量，旧代靠 LRU 淘汰（laipeng668 另有清理 job，这里省掉）。
+      - name: 计算缓存 key
+        id: cachekey
+        env:
+          SRC_HASH7: ${{ steps.source.outputs.hash7 }}
+          CONFIG_HASH: ${{ hashFiles('config/**', 'scripts/**', '.github/workflows/build.yml') }}
+        run: |
+          PREFIX="libwrt-${REPO_BRANCH}-${TARGET}-${SUBTARGET}-${DEVICE}"
+          echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+          echo "build_key=${PREFIX}-build-${SRC_HASH7}-${CONFIG_HASH:0:12}" >> "$GITHUB_OUTPUT"
+          echo "dl_key=${PREFIX}-dl-${SRC_HASH7}-${CONFIG_HASH:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 ccache + staging_dir(host/toolchain)
+        id: cache-build
+        if: env.USE_CACHE == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.cachekey.outputs.build_key }}
+          restore-keys: |
+            ${{ steps.cachekey.outputs.prefix }}-build-
+          path: |
+            ${{ env.OPENWRT_PATH }}/.ccache
+            ${{ env.OPENWRT_PATH }}/staging_dir/host*
+            ${{ env.OPENWRT_PATH }}/staging_dir/tool*
+
+      - name: 恢复 dl（源码包下载缓存）
+        id: cache-dl
+        if: env.USE_CACHE == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.cachekey.outputs.dl_key }}
+          restore-keys: |
+            ${{ steps.cachekey.outputs.prefix }}-dl-
+          path: ${{ env.OPENWRT_PATH }}/dl
+
+      - name: diy-part1（feeds 更新前，可选）
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/scripts/diy-part1.sh" ]; then
+            chmod +x "$GITHUB_WORKSPACE/scripts/diy-part1.sh"
+            cd "$OPENWRT_PATH" && "$GITHUB_WORKSPACE/scripts/diy-part1.sh"
+          else
+            echo "无 scripts/diy-part1.sh，跳过"
+          fi
+
+      - name: 更新并安装 feeds
+        run: |
+          cd "$OPENWRT_PATH"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 注入 config + files overlay + diy-part2
+        run: |
+          cd "$OPENWRT_PATH"
+          # --- config: 指定路径 > 常见备选 > 自动最小种子（保证仓库只有本文件也能跑通）---
+          SRC=""
+          for cand in "$CONFIG_FILE" config/ax18.config config/cmiot_ax18.config .config; do
+            if [ -f "$GITHUB_WORKSPACE/$cand" ]; then SRC="$GITHUB_WORKSPACE/$cand"; break; fi
+          done
+          if [ -n "$SRC" ]; then
+            echo "使用配置: $SRC"
+            cp -f "$SRC" .config
+          else
+            echo "::warning::未找到 $CONFIG_FILE，生成最小种子配置（仅设备+ccache，无额外插件）"
+            : > .config
+          fi
+          # 强制钉死目标设备与 ccache（种子式 diffconfig 也能补全；完整 .config 重复行无害，
+          # kconfig 以后出现者为准）。若配置里选了别的设备，下面的校验会直接报错停下。
+          cat >> .config <<EOF
+          CONFIG_TARGET_${TARGET}=y
+          CONFIG_TARGET_${TARGET}_${SUBTARGET}=y
+          CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y
+          CONFIG_CCACHE=y
+          EOF
+          # --- files/ overlay ---
+          if [ -d "$GITHUB_WORKSPACE/files" ]; then
+            echo "注入 files/ overlay"
+            mkdir -p files && cp -a "$GITHUB_WORKSPACE/files/." files/
+          fi
+          # --- diy 脚本（feeds 后、defconfig 前）---
+          for s in diy-part2.sh diy.sh; do
+            if [ -f "$GITHUB_WORKSPACE/scripts/$s" ]; then
+              echo "执行 scripts/$s"
+              chmod +x "$GITHUB_WORKSPACE/scripts/$s"
+              "$GITHUB_WORKSPACE/scripts/$s"
+            fi
+          done
+          # --- defconfig 展开并校验设备真的被选中 ---
+          make defconfig
+          for sym in "CONFIG_TARGET_BOARD=\"${TARGET}\"" \
+                     "CONFIG_TARGET_SUBTARGET=\"${SUBTARGET}\"" \
+                     "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y"; do
+            if ! grep -Fxq "$sym" .config; then
+              echo "::error::defconfig 后未选中 $sym —— config 与 25.12-nss 不匹配"
+              grep -E '^CONFIG_TARGET_.*DEVICE.*=y' .config || true
+              exit 1
+            fi
+          done
+          echo "已选设备确认: ${DEVICE}；启用包数量: $(grep -c '^CONFIG_PACKAGE_.*=y' .config)"
+
+      # 恢复的 staging_dir 时间戳是旧的，不 touch stamp 的话 make 会判定
+      # host 工具/工具链过期而全量重编，缓存白恢复（两家上游都有这步）。
+      - name: 刷新缓存 stamp
+        if: env.USE_CACHE == 'true' && steps.cache-build.outputs.cache-matched-key != ''
+        run: |
+          cd "$OPENWRT_PATH"
+          echo "命中缓存: ${{ steps.cache-build.outputs.cache-matched-key }}"
+          if [ -d staging_dir ]; then
+            find staging_dir -type d -name stamp -not -path '*target*' \
+              -exec sh -c 'find "$1" -type f -exec touch {} +' _ {} \; 2>/dev/null || true
+          fi
+          mkdir -p tmp && echo 1 > tmp/.build
+          du -sh .ccache staging_dir dl 2>/dev/null || true
+
+      - name: 下载源码包 make download
+        run: |
+          cd "$OPENWRT_PATH"
+          for attempt in 1 2 3; do
+            if make download -j"$(nproc)"; then break; fi
+            [ "$attempt" -eq 3 ] && { echo "::error::make download 失败（3 次）"; exit 1; }
+            echo "::warning::download 失败 attempt $attempt/3，清残包重试"
+            find dl -type f -size -1024c -print -delete
+            sleep $((attempt * 5))
+          done
+          du -sh dl; df -hT /mnt
+
+      - name: 编译固件
+        id: compile
+        env:
+          CCACHE_DIR: ${{ env.OPENWRT_PATH }}/.ccache
+          CCACHE_MAXSIZE: 4G
+        run: |
+          cd "$OPENWRT_PATH"
+          echo "$(nproc) 线程编译，开始 $(date '+%F %T %Z')"
+          # 并行失败自动降单线程 V=s 重跑：并行日志看不出真错误，
+          # 单线程既能定位、也能越过偶发的并行竞态（两家上游标准写法）。
+          make -j"$(nproc)" || make -j1 V=s
+          echo "编译完成 $(date '+%F %T %Z')"
+          ccache -s || true
+          df -hT /mnt
+
+      # 编译成功才存缓存，避免把半成品/污染状态存进去（restore/save 分离的意义）。
+      # key 已存在（精确命中）时 save 会失败，故用 cache-hit 守卫。
+      - name: 保存 ccache + staging_dir 缓存
+        if: env.USE_CACHE == 'true' && success() && steps.cache-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.cachekey.outputs.build_key }}
+          path: |
+            ${{ env.OPENWRT_PATH }}/.ccache
+            ${{ env.OPENWRT_PATH }}/staging_dir/host*
+            ${{ env.OPENWRT_PATH }}/staging_dir/tool*
+
+      - name: 保存 dl 缓存
+        if: env.USE_CACHE == 'true' && success() && steps.cache-dl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.cachekey.outputs.dl_key }}
+          path: ${{ env.OPENWRT_PATH }}/dl
+
+      - name: 整理产物 + 校验镜像 < 96.5MiB
+        id: organize
+        run: |
+          cd "$OPENWRT_PATH"
+          BIN="bin/targets/${TARGET}/${SUBTARGET}"
+          [ -d "$BIN" ] || { echo "::error::无产物目录 $BIN"; ls -R bin/targets || true; exit 1; }
+          ls -lh "$BIN"
+          OUT="$GITHUB_WORKSPACE/artifact"
+          mkdir -p "$OUT"
+          # 只收 AX18 的镜像（sysupgrade + factory），不收同 target 其它机型
+          shopt -s nullglob
+          IMAGES=( "$BIN"/*"${DEVICE}"*sysupgrade* "$BIN"/*"${DEVICE}"*factory* )
+          if [ "${#IMAGES[@]}" -eq 0 ]; then
+            echo "::error::未找到 ${DEVICE} 镜像（期望 *${DEVICE}*sysupgrade* / *factory*）"
+            ls -lh "$BIN"; exit 1
+          fi
+          FAIL=0
+          {
+            echo "### LibWrt 25.12-nss / ${DEVICE}"
+            echo ""
+            echo "| 镜像 | 大小 | 上限 96.5MiB |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for img in "${IMAGES[@]}"; do
+            SIZE=$(stat -c%s "$img")
+            HUMAN=$(numfmt --to=iec-i --suffix=B "$SIZE")
+            echo "$img  $SIZE B ($HUMAN)"
+            if [ "$SIZE" -ge "$MAX_IMAGE_BYTES" ]; then
+              echo "::error::$(basename "$img") = $HUMAN >= 96.5MiB，塞不进 rootfs 分区，砍包/砍功能后重编"
+              echo "| $(basename "$img") | $HUMAN | ❌ 超限 |" >> "$GITHUB_STEP_SUMMARY"
+              FAIL=1
+            else
+              echo "| $(basename "$img") | $HUMAN | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            cp -f "$img" "$OUT/"
+          done
+          # 附带可复现性材料: 实际生效的 .config、manifest、sha256sums、buildinfo
+          cp -f .config "$OUT/${DEVICE}.config"
+          for f in "$BIN"/*.manifest "$BIN"/sha256sums "$BIN"/*.buildinfo "$BIN"/profiles.json; do
+            [ -f "$f" ] && cp -f "$f" "$OUT/" || true
+          done
+          (cd "$OUT" && sha256sum *"${DEVICE}"* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          echo "date=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT"
+          # 超限仍让 artifact 上传（下一步 always），方便下载检查，但 job 判失败、禁止发 Release
+          [ "$FAIL" -eq 0 ] || exit 1
+
+      - name: 上传 artifact
+        if: always() && hashFiles('artifact/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: libwrt-25.12-nss-${{ env.DEVICE }}-${{ steps.source.outputs.hash7 }}-${{ steps.organize.outputs.date }}
+          path: artifact/*
+          if-no-files-found: error
+          compression-level: 0   # 镜像已压缩，再压纯浪费时间
+          retention-days: 14
+
+      # 可选 Release: 用 gh CLI（runner 预装），不引第三方 action。
+      # tag 带日期+源码 hash，每次新 tag 不覆盖旧固件，可回滚。
+      - name: 发布 Release（可选）
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ax18-${{ steps.organize.outputs.date }}-${{ steps.source.outputs.hash7 }}
+        run: |
+          cd "$GITHUB_WORKSPACE/artifact"
+          cat > /tmp/release-notes.md <<EOF
+          LibWrt 25.12-nss 云编译 — CMIOT AX18 (cmiot_ax18)
+
+          - 源码: ${REPO_URL} @ ${REPO_BRANCH} (${{ steps.source.outputs.hash }})
+          - 配置: ${CONFIG_FILE}
+          - 镜像已校验 < 96.5MiB（rootfs 分区上限）
+          - 刷机: 已在 LibWrt/OpenWrt 上用 sysupgrade；原厂/救砖用 factory.ubi（以实际产物为准）
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "AX18 LibWrt 25.12-nss ${TAG}" \
+            --notes-file /tmp/release-notes.md \
+            ./*"${DEVICE}"* SHA256SUMS.txt "${DEVICE}.config"
+          echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "$GITHUB_STEP_SUMMARY"

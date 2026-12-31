@@ -302,7 +302,7 @@ jobs:
           echo "$(nproc) 线程编译，开始 $(date '+%F %T %Z')"
           # 并行失败自动降单线程 V=s 重跑：并行日志看不出真错误，
           # 单线程既能定位、也能越过偶发的并行竞态（两家上游标准写法）。
-          make -j"$(nproc)" || make -j1 V=s
+          make -j"$(nproc)" > /tmp/build.log 2>&1 || { tail -n 300 /tmp/build.log; echo "=== single-thread retry ==="; make -j1 V=s 2>&1 | tail -n 300; exit 1; }
           echo "编译完成 $(date '+%F %T %Z')"
           ccache -s || true
           df -hT /mnt
@@ -310,7 +310,7 @@ jobs:
       # 编译成功才存缓存，避免把半成品/污染状态存进去（restore/save 分离的意义）。
       # key 已存在（精确命中）时 save 会失败，故用 cache-hit 守卫。
       - name: 保存 ccache + staging_dir 缓存
-        if: env.USE_CACHE == 'true' && success() && steps.cache-build.outputs.cache-hit != 'true'
+        if: always() && env.USE_CACHE == 'true' && steps.cache-build.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           key: ${{ steps.cachekey.outputs.build_key }}
@@ -320,7 +320,7 @@ jobs:
             ${{ env.OPENWRT_PATH }}/staging_dir/tool*
 
       - name: 保存 dl 缓存
-        if: env.USE_CACHE == 'true' && success() && steps.cache-dl.outputs.cache-hit != 'true'
+        if: always() && env.USE_CACHE == 'true' && steps.cache-dl.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           key: ${{ steps.cachekey.outputs.dl_key }}

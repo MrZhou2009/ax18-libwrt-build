@@ -303,7 +303,7 @@ jobs:
           # 并行失败自动降单线程 V=s 重跑：并行日志看不出真错误，
           # 单线程既能定位、也能越过偶发的并行竞态（两家上游标准写法）。
           if ! timeout 240m make -j"$(nproc)" > /tmp/build.log 2>&1; then
-            grep -nE 'ERROR:|Error [0-9]|cannot stat|No such file' /tmp/build.log | tail -n 50 || true
+            grep -nE -B3 -A3 'cannot stat|No such file|Error [0-9]' /tmp/build.log | tail -n 100 || true
             tail -n 300 /tmp/build.log
             echo "=== single-thread retry ==="
             make -j1 V=s > /tmp/retry.log 2>&1; ec=$?

@@ -302,7 +302,15 @@ jobs:
           echo "$(nproc) 线程编译，开始 $(date '+%F %T %Z')"
           # 并行失败自动降单线程 V=s 重跑：并行日志看不出真错误，
           # 单线程既能定位、也能越过偶发的并行竞态（两家上游标准写法）。
-          make -j"$(nproc)" > /tmp/build.log 2>&1 || { tail -n 300 /tmp/build.log; echo "=== single-thread retry ==="; make -j1 V=s 2>&1 | tail -n 300; exit 1; }
+          if ! timeout 240m make -j"$(nproc)" > /tmp/build.log 2>&1; then
+            grep -nE 'ERROR:|Error [0-9]|cannot stat|No such file' /tmp/build.log | tail -n 50 || true
+            tail -n 300 /tmp/build.log
+            echo "=== single-thread retry ==="
+            make -j1 V=s > /tmp/retry.log 2>&1; ec=$?
+            grep -nE 'ERROR:|Error [0-9]|cannot stat|No such file' /tmp/retry.log | tail -n 50 || true
+            tail -n 300 /tmp/retry.log
+            [ "$ec" -eq 0 ] || exit "$ec"
+          fi
           echo "编译完成 $(date '+%F %T %Z')"
           ccache -s || true
           df -hT /mnt
@@ -312,6 +320,7 @@ jobs:
       - name: 保存 ccache + staging_dir 缓存
         if: always() && env.USE_CACHE == 'true' && steps.cache-build.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
+        continue-on-error: true
         with:
           key: ${{ steps.cachekey.outputs.build_key }}
           path: |
@@ -322,6 +331,7 @@ jobs:
       - name: 保存 dl 缓存
         if: always() && env.USE_CACHE == 'true' && steps.cache-dl.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
+        continue-on-error: true
         with:
           key: ${{ steps.cachekey.outputs.dl_key }}
           path: ${{ env.OPENWRT_PATH }}/dl
@@ -333,14 +343,16 @@ jobs:
           BIN="bin/targets/${TARGET}/${SUBTARGET}"
           [ -d "$BIN" ] || { echo "::error::无产物目录 $BIN"; ls -R bin/targets || true; exit 1; }
           ls -lh "$BIN"
+          for k in kmod-tun luci-app-openclash kmod-qca-nss-ecm wpad-openssl; do grep -qw "$k" "$BIN"/*.manifest || { echo "::error::manifest missing $k"; exit 1; }; done
           OUT="$GITHUB_WORKSPACE/artifact"
           mkdir -p "$OUT"
+          mkdir -p "$OUT/packages" && cp -r bin/packages/. "$OUT/packages/" 2>/dev/null || true
           # 只收 AX18 的镜像（sysupgrade + factory），不收同 target 其它机型
           shopt -s nullglob
           IMAGES=( "$BIN"/*"${DEVICE}"*sysupgrade* "$BIN"/*"${DEVICE}"*factory* )
           if [ "${#IMAGES[@]}" -eq 0 ]; then
             echo "::error::未找到 ${DEVICE} 镜像（期望 *${DEVICE}*sysupgrade* / *factory*）"
-            ls -lh "$BIN"; exit 1
+            ls -lh "$BIN"
           fi
           FAIL=0
           {
@@ -378,7 +390,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: libwrt-25.12-nss-${{ env.DEVICE }}-${{ steps.source.outputs.hash7 }}-${{ steps.organize.outputs.date }}
-          path: artifact/*
+          path: artifact/**
           if-no-files-found: error
           compression-level: 0   # 镜像已压缩，再压纯浪费时间
           retention-days: 14

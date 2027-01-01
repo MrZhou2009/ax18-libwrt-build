@@ -231,6 +231,7 @@ EOF
 		if [ "$CHANGED" = 1 ] && [ "$RELOAD_FIREWALL" = 1 ] && [ -x /etc/init.d/firewall ]; then
 			warn "reloading firewall (OpenClash rules rebuild, brief proxy interruption possible)"
 			run "/etc/init.d/firewall reload >/dev/null 2>&1 || true"
+  [ -x /etc/init.d/openclash ] && /etc/init.d/openclash restart || true
 		fi
 	else warn "uci not found, skipped UCI section"; fi
 
@@ -313,6 +314,7 @@ do_rollback() {
 		[ -f "$BACKUP_DIR/firewall.uci.orig" ] && run "uci -q import firewall < $BACKUP_DIR/firewall.uci.orig && uci commit firewall"
 		[ -f "$BACKUP_DIR/network.uci.orig" ]  && run "uci -q import network  < $BACKUP_DIR/network.uci.orig  && uci commit network"
 		[ "$RELOAD_FIREWALL" = 1 ] && [ -x /etc/init.d/firewall ] && run "/etc/init.d/firewall reload >/dev/null 2>&1 || true"
+  [ -x /etc/init.d/openclash ] && /etc/init.d/openclash restart || true
 	fi
 	if [ -f "$BACKUP_DIR/governor.orig" ]; then
 		g="$(cat "$BACKUP_DIR/governor.orig")"

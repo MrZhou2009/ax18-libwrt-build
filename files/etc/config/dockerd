@@ -1,0 +1,2 @@
+config globals 'globals'
+	option data_root '/mnt/sda3/docker'

@@ -19,4 +19,9 @@ jobs:
           "$GITHUB_WORKSPACE/scripts/diy-part2.sh"
           make defconfig
       - name: build libffi only
-        run: cd $HOME/openwrt && make package/feeds/packages/libffi/compile V=s -j4 2>&1 | tail -n 100
+        run: |
+          cd $HOME/openwrt
+          set -o pipefail
+          make tools/install -j4
+          make toolchain/install -j4
+          make package/feeds/packages/libffi/compile V=s -j4 2>&1 | tail -n 100
